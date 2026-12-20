@@ -313,6 +313,9 @@ function Lobby({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const previewRef = useRef<MediaStream | null>(null);
   const handedOff = useRef(false);
+  // the prefilled name is a suggestion: the first tap selects it, so typing
+  // replaces it instead of landing after it. Later taps edit normally.
+  const firstFocus = useRef(true);
 
   // A name in the link is a suggestion, never a decision: fill the field with
   // it, then take it out of the address bar so a copied link cannot carry it on.
@@ -497,6 +500,11 @@ function Lobby({
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && joinNow()}
+                  onFocus={(e) => {
+                    if (!firstFocus.current) return;
+                    firstFocus.current = false;
+                    e.currentTarget.select();
+                  }}
                   placeholder="What should people call you"
                   autoComplete="off"
                   maxLength={40}
