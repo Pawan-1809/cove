@@ -8,6 +8,7 @@ import {
 } from "@/components/icons";
 import { useCall, type Participant } from "@/lib/use-call";
 import * as sig from "@/lib/signal";
+import { Mark } from "@/components/Mark";
 
 function initials(name: string) {
   return name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
@@ -412,7 +413,10 @@ function Lobby({
     <div className={s.lobby}>
       <div className={`${s.lobbyCard} glass`}>
         <div className={s.lobbyHead}>
-          <span className={s.wordmark}>Cove</span>
+          <span className={s.brand}>
+            <Mark size={22} />
+            <span className={s.wordmark}>Cove</span>
+          </span>
           <span className={s.slash}>/</span>
           <span className={s.roomName}>{code}</span>
         </div>
@@ -782,7 +786,10 @@ function Room({
       <div className={s.lobby}>
         <div className={`${s.lobbyCard} glass`}>
           <div className={s.lobbyHead}>
-            <span className={s.wordmark}>Cove</span>
+            <span className={s.brand}>
+              <Mark size={22} />
+              <span className={s.wordmark}>Cove</span>
+            </span>
             <span className={s.slash}>/</span>
             <span className={s.roomName}>{code}</span>
           </div>
@@ -816,7 +823,10 @@ function Room({
   return (
     <div className={s.shell}>
       <header className={s.top}>
-        <span className={s.wordmark}>Cove</span>
+        <span className={s.brand}>
+          <Mark size={22} />
+          <span className={s.wordmark}>Cove</span>
+        </span>
         <span className={s.slash}>/</span>
         <span className={s.roomName}>{code}</span>
         <button

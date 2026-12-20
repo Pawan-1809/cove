@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import s from "./page.module.css";
+import { Mark } from "@/components/Mark";
 
 // room codes read as <word>-<number>, short enough to say out loud
 const WORDS = ["bay", "reef", "tide", "dune", "fern", "grove", "moss", "ridge", "stone", "wave"];
@@ -47,7 +48,10 @@ export default function Home() {
   return (
     <div className={s.page}>
       <header className={s.top}>
-        <span className={s.wordmark}>Cove</span>
+        <span className={s.brand}>
+          <Mark size={22} />
+          <span className={s.wordmark}>Cove</span>
+        </span>
         <span className={s.topNote}>No sign-up, no install</span>
       </header>
 
