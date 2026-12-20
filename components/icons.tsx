@@ -158,3 +158,17 @@ export const Chevron = ({ size = 18, className }: P) => (
     <path d="M6 14.5 12 8.5l6 6" />
   </svg>
 );
+
+export const Lock = ({ size, className }: P) => (
+  <svg {...base(size)} className={className} aria-hidden>
+    <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+    <path d="M8 10.5V7a4 4 0 0 1 8 0v3.5" />
+  </svg>
+);
+
+export const LockOpen = ({ size, className }: P) => (
+  <svg {...base(size)} className={className} aria-hidden>
+    <rect x="4.5" y="10.5" width="15" height="10" rx="2.5" />
+    <path d="M8 10.5V7a4 4 0 0 1 7.5-2" />
+  </svg>
+);

@@ -63,3 +63,30 @@
 }
 .or::before, .or::after { content: ""; height: 1px; flex: 1; background: var(--line); }
 .foot { margin: var(--s-4) 0 0; font-size: var(--fs-xs); color: var(--ink-mute); line-height: var(--lh-loose); }
+
+/* ---------- who can join ---------- */
+.seg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s-1);
+  padding: 3px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+}
+.segBtn {
+  height: calc(var(--h-btn) - 6px);
+  padding: 0 var(--s-2);
+  border: 0;
+  border-radius: calc(var(--r-sm) - 2px);
+  background: transparent;
+  color: var(--ink-mute);
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background var(--t) var(--ease), color var(--t) var(--ease);
+}
+.segBtn:hover { color: var(--ink-soft); }
+.segBtn:focus-visible { outline: 2px solid var(--amber-hot); outline-offset: 1px; }
+.segOn { background: var(--surface-lift); color: var(--ink); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }

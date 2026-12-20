@@ -17,19 +17,31 @@ export default function Home() {
   const router = useRouter();
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
+  const [mode, setMode] = useState<"open" | "restricted">("open");
 
   const room = code.trim().toLowerCase().replace(/\s+/g, "-");
   const canJoin = room.length > 0;
 
+  function openRoom(target: string) {
+    // the name is stored on this device, never carried in the link: an invite
+    // should ask the other person who they are, not tell them
+    const chosen = name.trim();
+    try {
+      if (chosen) localStorage.setItem("cove:name", chosen);
+      sessionStorage.setItem("cove:newmode", mode);
+    } catch {
+      // private mode may refuse; the lobby asks for the name again
+    }
+    router.push(`/room/${target}`);
+  }
+
   function start() {
-    const q = name.trim() ? `?name=${encodeURIComponent(name.trim())}` : "";
-    router.push(`/room/${makeCode()}${q}`);
+    openRoom(makeCode());
   }
 
   function join() {
     if (!canJoin) return;
-    const q = name.trim() ? `?name=${encodeURIComponent(name.trim())}` : "";
-    router.push(`/room/${room}${q}`);
+    openRoom(room);
   }
 
   return (
@@ -75,6 +87,27 @@ export default function Home() {
               placeholder="What should people call you"
               autoComplete="off"
             />
+          </div>
+          <div className={s.field}>
+            <div className={s.label}>Who can join</div>
+            <div className={s.seg} role="group" aria-label="Who can join">
+              <button
+                type="button"
+                className={`${s.segBtn} ${mode === "open" ? s.segOn : ""}`}
+                aria-pressed={mode === "open"}
+                onClick={() => setMode("open")}
+              >
+                Anyone with the link
+              </button>
+              <button
+                type="button"
+                className={`${s.segBtn} ${mode === "restricted" ? s.segOn : ""}`}
+                aria-pressed={mode === "restricted"}
+                onClick={() => setMode("restricted")}
+              >
+                Only if I let them in
+              </button>
+            </div>
           </div>
           <div className={s.actions}>
             <button className="btn btn-primary" onClick={start}>

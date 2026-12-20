@@ -32,8 +32,14 @@ function randomId() {
   return Math.random().toString(36).slice(2, 10);
 }
 
-export function useCall(code: string, name: string) {
-  const peerId = useMemo(randomId, []);
+export type JoinOptions = { mic?: boolean; cam?: boolean; media?: MediaStream | null; peerId?: string };
+
+export function useCall(code: string, name: string, options: JoinOptions = {}) {
+  const peerId = useMemo(() => options.peerId ?? randomId(), []);
+  // what was chosen before joining: fixed for this mount, read inside effects
+  const startMic = useRef(options.mic ?? true);
+  const startCam = useRef(options.cam ?? true);
+  const handedMedia = useRef<MediaStream | null>(options.media ?? null);
   const [status, setStatus] = useState<CallStatus>("idle");
   const [error, setError] = useState<string | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
@@ -42,8 +48,8 @@ export function useCall(code: string, name: string) {
   const [transcript, setTranscript] = useState<TranscriptLine[]>([]);
   const [minutes, setMinutes] = useState<MinutesPayload | null>(null);
   const [minutesBusy, setMinutesBusy] = useState(false);
-  const [micOn, setMicOn] = useState(true);
-  const [camOn, setCamOn] = useState(true);
+  const [micOn, setMicOn] = useState(options.mic ?? true);
+  const [camOn, setCamOn] = useState(options.cam ?? true);
   const [screenOn, setScreenOn] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
@@ -53,6 +59,12 @@ export function useCall(code: string, name: string) {
   const [blurOn, setBlurOn] = useState(false);
   const [blurMode, setBlurMode] = useState<BlurMode>("off");
   const [previewStream, setPreviewStream] = useState<MediaStream | null>(null);
+  // host actions arrive as writes to my own node, so the client notices them here
+  const [removedByHost, setRemovedByHost] = useState(false);
+  const [roomClosed, setRoomClosed] = useState(false);
+  const [roomMode, setRoomMode] = useState<sig.RoomMode>("open");
+  const [waiting, setWaiting] = useState<{ id: string; name: string }[]>([]);
+  const muteNonceRef = useRef(0);
 
   const roomRef = useRef<RoomDoc | null>(null);
   const docLinkRef = useRef<{ setScribe: (v: boolean) => void; destroy: () => void } | null>(null);
@@ -105,12 +117,26 @@ export function useCall(code: string, name: string) {
   }, []);
 
   const startLocalMedia = useCallback(async () => {
-    const media = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+    // the lobby already opened the camera and the mic, so reuse that stream
+    // rather than asking for the devices a second time on the way in
+    const handed = handedMedia.current;
+    handedMedia.current = null;
+    const media =
+      handed && handed.getTracks().some((t) => t.readyState === "live")
+        ? handed
+        : await navigator.mediaDevices.getUserMedia({ video: true, audio: true }).catch(() =>
+            // a camera that is missing or blocked should not keep anyone out
+            navigator.mediaDevices.getUserMedia({ audio: true, video: false }),
+          );
     localStreamRef.current = media;
     setLocalStream(media);
     const { pc, sessionId } = await ensurePublisher();
     const video = media.getVideoTracks()[0];
     const audio = media.getAudioTracks()[0];
+    // join muted or with the camera off if that is what was chosen in the
+    // lobby; the track is still published, so it can be switched on inside
+    if (video) video.enabled = startCam.current;
+    if (audio) audio.enabled = startMic.current;
     const specs = [];
     if (video) {
       pc.addTransceiver(video, { direction: "sendonly", streams: [media] });
@@ -123,7 +149,11 @@ export function useCall(code: string, name: string) {
     await publishOn(sessionId, pc, specs);
     if (video) await pushTrackToDirectory("camera", sessionId, "video", true);
     if (audio) await pushTrackToDirectory("mic", sessionId, "audio", true);
-  }, [ensurePublisher, pushTrackToDirectory]);
+    await sig.patchPeer(code, peerId, {
+      camOn: Boolean(video?.enabled),
+      micOn: Boolean(audio?.enabled),
+    });
+  }, [ensurePublisher, pushTrackToDirectory, code, peerId]);
 
   const stopLocalMedia = useCallback(async () => {
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -390,8 +420,8 @@ export function useCall(code: string, name: string) {
         await sig.announcePeer(code, peerId, {
           name,
           at: Date.now(),
-          camOn: true,
-          micOn: true,
+          camOn: startCam.current,
+          micOn: startMic.current,
           screenOn: false,
           tracks: {},
         });
@@ -410,19 +440,50 @@ export function useCall(code: string, name: string) {
     })();
 
     const stopPeers = sig.watchPeers(code, (peers) => {
-      const list: Participant[] = Object.entries(peers).map(([id, node]) => ({
-        id,
-        name: node.name ?? "Guest",
-        camOn: Boolean(node.camOn),
-        micOn: Boolean(node.micOn),
-        screenOn: Boolean(node.screenOn),
-        isSelf: id === peerId,
-      }));
+      const list: Participant[] = [];
+      const queue: { id: string; name: string }[] = [];
+      for (const [id, node] of Object.entries(peers)) {
+        // someone removed by the host, or still waiting to be let in, is not
+        // in the room: they are not shown, subscribed to, or counted
+        if (node.removed || node.status === "denied") continue;
+        if (node.status === "pending") {
+          if (id !== peerId) queue.push({ id, name: node.name ?? "Guest" });
+          continue;
+        }
+        list.push({
+          id,
+          name: node.name ?? "Guest",
+          camOn: Boolean(node.camOn),
+          micOn: Boolean(node.micOn),
+          screenOn: Boolean(node.screenOn),
+          isSelf: id === peerId,
+        });
+      }
       list.sort((a, b) => (a.isSelf ? -1 : b.isSelf ? 1 : a.name.localeCompare(b.name)));
+      queue.sort((a, b) => a.name.localeCompare(b.name));
       setParticipants(list);
+      setWaiting(queue);
+
+      const me = peers[peerId];
+      if (me?.removed) setRemovedByHost(true);
+      if (me?.muteNonce && me.muteNonce !== muteNonceRef.current) {
+        muteNonceRef.current = me.muteNonce;
+        const track = localStreamRef.current?.getAudioTracks()[0];
+        if (track) track.enabled = false;
+        setMicOn(false);
+      }
+
       syncSubscriptions(peers);
-      const ids = Object.keys(peers).sort();
+      // the scribe is whoever is actually in the room, never someone still
+      // waiting at the door
+      const ids = list.map((p) => p.id).sort();
       link.setScribe(ids[0] === peerId);
+    });
+
+    const stopRoom = sig.watchRoom(code, (room) => {
+      if (!room) return;
+      setRoomClosed(Boolean(room.closed));
+      setRoomMode(room.mode === "restricted" ? "restricted" : "open");
     });
 
     const stopMinutes = sig.watchMinutes(code, (m) => {
@@ -448,6 +509,7 @@ export function useCall(code: string, name: string) {
       clearInterval(minutesTimer);
       clearInterval(sweepTimer);
       stopPeers();
+      stopRoom();
       stopMinutes();
       stopTranscriber();
       void sig.dropPeer(code, peerId);
@@ -467,23 +529,57 @@ export function useCall(code: string, name: string) {
 
   /* ---------- controls ---------- */
 
+  // Someone who joined without a camera or a mic (blocked, or the device was
+  // not there) gets one the moment they ask for it, instead of a dead button.
+  const addLiveTrack = useCallback(
+    async (kind: "camera" | "mic") => {
+      try {
+        const fresh = await navigator.mediaDevices.getUserMedia(
+          kind === "camera" ? { video: true } : { audio: true },
+        );
+        const added = kind === "camera" ? fresh.getVideoTracks()[0] : fresh.getAudioTracks()[0];
+        if (!added) return false;
+        const next = new MediaStream([...(localStreamRef.current?.getTracks() ?? []), added]);
+        localStreamRef.current = next;
+        setLocalStream(next);
+        const { pc, sessionId } = await ensurePublisher();
+        pc.addTransceiver(added, { direction: "sendonly", streams: [next] });
+        await publishOn(sessionId, pc, [{ track: added, trackName: kind }]);
+        await pushTrackToDirectory(kind, sessionId, kind === "camera" ? "video" : "audio", true);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [ensurePublisher, pushTrackToDirectory],
+  );
+
   const toggleMic = useCallback(async () => {
     const track = localStreamRef.current?.getAudioTracks()[0];
-    if (!track) return;
+    if (!track) {
+      if (await addLiveTrack("mic")) {
+        setMicOn(true);
+        if (!recorderRef.current) startTranscriber();
+      }
+      return;
+    }
     const next = !track.enabled;
     track.enabled = next;
     setMicOn(next);
     await sig.patchPeer(code, peerId, { micOn: next });
-  }, [code, peerId]);
+  }, [addLiveTrack, code, peerId, startTranscriber]);
 
   const toggleCam = useCallback(async () => {
     const track = localStreamRef.current?.getVideoTracks()[0];
-    if (!track) return;
+    if (!track) {
+      if (await addLiveTrack("camera")) setCamOn(true);
+      return;
+    }
     const next = !track.enabled;
     track.enabled = next;
     setCamOn(next);
     await sig.patchPeer(code, peerId, { camOn: next });
-  }, [code, peerId]);
+  }, [addLiveTrack, code, peerId]);
 
   const toggleScreen = useCallback(async () => {
     if (screenOn) {
@@ -558,6 +654,61 @@ export function useCall(code: string, name: string) {
     await buildMinutes();
   }, [buildMinutes]);
 
+  /* ---------- host actions ---------- */
+
+  const admitPeer = useCallback(
+    async (id: string) => {
+      await sig.patchPeer(code, id, { status: "admitted" });
+    },
+    [code],
+  );
+
+  const denyPeer = useCallback(
+    async (id: string) => {
+      await sig.patchPeer(code, id, { status: "denied" });
+    },
+    [code],
+  );
+
+  const removePeer = useCallback(
+    async (id: string) => {
+      await sig.removePeer(code, id);
+    },
+    [code],
+  );
+
+  const mutePeer = useCallback(
+    async (id: string) => {
+      await sig.forceMute(code, id);
+    },
+    [code],
+  );
+
+  const closeRoom = useCallback(async () => {
+    await sig.patchRoom(code, { closed: true, closedAt: Date.now() });
+  }, [code]);
+
+  const reopenRoom = useCallback(async () => {
+    await sig.patchRoom(code, { closed: false });
+  }, [code]);
+
+  const changeRoomMode = useCallback(
+    async (mode: sig.RoomMode) => {
+      await sig.patchRoom(code, { mode });
+    },
+    [code],
+  );
+
+  // being removed or the room being closed ends the call here and now: the
+  // camera and mic go off rather than staying on under a notice
+  useEffect(() => {
+    if (!removedByHost && !roomClosed) return;
+    stopTranscriber();
+    localStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    void sig.dropPeer(code, peerId);
+  }, [removedByHost, roomClosed, code, peerId, stopTranscriber]);
+
   return {
     peerId,
     status,
@@ -587,5 +738,16 @@ export function useCall(code: string, name: string) {
     sendChat,
     writeMinutesNow,
     stopLocalMedia,
+    removedByHost,
+    roomClosed,
+    roomMode,
+    waiting,
+    admitPeer,
+    denyPeer,
+    removePeer,
+    mutePeer,
+    closeRoom,
+    reopenRoom,
+    changeRoomMode,
   };
 }

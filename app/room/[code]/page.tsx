@@ -4,9 +4,10 @@ import { useRouter } from "next/navigation";
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import s from "../room.module.css";
 import {
-  Board, Cam, CamOff, Chat, Copy, Leave, Mic, MicOff, Screen, Send, Sparkle, Dot, Blur, Expand, Pip, Pin, Sun, Moon, Dots, Chevron, Close,
+  Board, Cam, CamOff, Chat, Copy, Leave, Mic, MicOff, Screen, Send, Sparkle, Dot, Blur, Expand, Pip, Pin, Sun, Moon, Dots, Chevron, Close, Lock, LockOpen,
 } from "@/components/icons";
 import { useCall, type Participant } from "@/lib/use-call";
+import * as sig from "@/lib/signal";
 
 function initials(name: string) {
   return name.split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
@@ -69,9 +70,12 @@ function Tile({
   compact,
   selected,
   pinned,
+  host,
   onSelect,
   onPin,
   onFullscreen,
+  onMute,
+  onRemove,
 }: {
   p: Participant;
   stream?: MediaStream;
@@ -79,9 +83,12 @@ function Tile({
   compact?: boolean;
   selected?: boolean;
   pinned?: boolean;
+  host?: boolean;
   onSelect?: () => void;
   onPin?: () => void;
   onFullscreen?: () => void;
+  onMute?: () => void;
+  onRemove?: () => void;
 }) {
   const showing = p.screenOn && screen ? screen : stream;
   return (
@@ -97,6 +104,7 @@ function Tile({
       <span className={`${s.chip} ${p.micOn ? "" : s.chipMuted}`}>
         {p.micOn ? <Mic size={12} /> : <MicOff size={12} />}
         {p.isSelf ? "You" : p.name}
+        {host ? " · Host" : ""}
         {!compact && p.screenOn ? " · presenting" : ""}
       </span>
       {!showing && !p.camOn && (
@@ -114,66 +122,425 @@ function Tile({
             <Expand size={16} />
             <span>Full screen</span>
           </button>
+          {onMute && (
+            <button className={s.tileBtn} onClick={onMute} aria-label={`Mute ${p.name}`}>
+              <MicOff size={16} />
+              <span>Mute</span>
+            </button>
+          )}
+          {onRemove && (
+            <button className={`${s.tileBtn} ${s.tileBtnDanger}`} onClick={onRemove} aria-label={`Remove ${p.name}`}>
+              <Leave size={16} />
+              <span>Remove</span>
+            </button>
+          )}
         </div>
       )}
     </div>
   );
 }
 
+type Join = { name: string; mic: boolean; cam: boolean; media: MediaStream | null };
+type Phase = "lobby" | "waiting" | "in" | "denied" | "closed";
+
+function randomId() {
+  return Math.random().toString(36).slice(2, 10);
+}
+
+function storedName() {
+  try {
+    return (localStorage.getItem("cove:name") ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function rememberName(name: string) {
+  try {
+    localStorage.setItem("cove:name", name);
+  } catch {
+    // a private-mode browser may refuse; the name still works for this call
+  }
+}
+
+// The host is whoever opened the room on this browser. The key never leaves
+// it, so a reload keeps the controls and a visitor never gets them.
+function storedHostKey(code: string) {
+  try {
+    return localStorage.getItem(`cove:host:${code}`) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberHostKey(code: string, key: string) {
+  try {
+    localStorage.setItem(`cove:host:${code}`, key);
+  } catch {
+    // without storage the host still hosts this session, just not after a reload
+  }
+}
+
+function modePickedAtHome(): sig.RoomMode {
+  try {
+    return sessionStorage.getItem("cove:newmode") === "restricted" ? "restricted" : "open";
+  } catch {
+    return "open";
+  }
+}
+
 export default function RoomPage({ params }: { params: Promise<{ code: string }> }) {
   const { code } = use(params);
   const router = useRouter();
-  const [name, setName] = useState("");
-  const [nameDraft, setNameDraft] = useState("");
+  const peerId = useRef(randomId()).current;
+  const [phase, setPhase] = useState<Phase>("lobby");
+  const [join, setJoin] = useState<Join | null>(null);
+  const [isHost, setIsHost] = useState(false);
 
-  useEffect(() => {
-    const fromQuery = new URLSearchParams(window.location.search).get("name");
-    const stored = localStorage.getItem("cove:name");
-    const resolved = (fromQuery || stored || "").trim();
-    if (resolved) {
-      localStorage.setItem("cove:name", resolved);
-      setName(resolved);
-      return;
-    }
-    // no name is fine: join as Anonymous
-    setName(`Anonymous ${Math.random().toString(36).slice(2, 6)}`);
-  }, []);
-
-  if (!name) {
-    const walk = () => {
-      const chosen = nameDraft.trim() || `Anonymous ${Math.random().toString(36).slice(2, 6)}`;
-      localStorage.setItem("cove:name", chosen);
-      setName(chosen);
-    };
-    return (
-      <div className={s.gate}>
-        <div className={`${s.gateCard} glass`}>
-          <span className={s.gateBrand}>Cove</span>
-          <h1 className={s.gateTitle}>Join {code}</h1>
-          <p className={s.gateNote}>
-            Your camera and mic start on. You can turn both off inside the room.
-          </p>
-          <input
-            className={s.gateInput}
-            value={nameDraft}
-            onChange={(e) => setNameDraft(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && walk()}
-            placeholder="Your name (or leave it blank)"
-            autoFocus
-          />
-          <button className="btn btn-primary" onClick={walk}>
-            Join room
-          </button>
-        </div>
-      </div>
-    );
+  function leave() {
+    if (phase === "waiting") void sig.dropPeer(code, peerId);
+    join?.media?.getTracks().forEach((t) => t.stop());
+    router.push("/");
   }
 
-  return <Room code={code} name={name} onLeave={() => router.push("/")} />;
+  async function enter(next: Join) {
+    setJoin(next);
+    let room: sig.RoomNode | null = null;
+    try {
+      room = await sig.readRoom(code);
+    } catch {
+      // signalling unreachable: fall through and let the room say so
+    }
+
+    if (!room) {
+      // first one here opens the room, and hosts it
+      const key = randomId() + randomId();
+      try {
+        await sig.createRoom(code, { hostKey: key, mode: modePickedAtHome(), createdAt: Date.now() });
+        rememberHostKey(code, key);
+      } catch {
+        // the room record is a convenience: without it everyone joins as before
+      }
+      setIsHost(true);
+      setPhase("in");
+      return;
+    }
+
+    const mine = storedHostKey(code);
+    const host = Boolean(mine && room.hostKey === mine);
+    setIsHost(host);
+    if (room.closed) {
+      setPhase("closed");
+      return;
+    }
+    if (host || room.mode !== "restricted") {
+      setPhase("in");
+      return;
+    }
+
+    // restricted room: knock, and wait to be let in
+    try {
+      await sig.announcePeer(code, peerId, {
+        name: next.name,
+        at: Date.now(),
+        camOn: next.cam,
+        micOn: next.mic,
+        screenOn: false,
+        tracks: {},
+        status: "pending",
+        askedAt: Date.now(),
+      });
+    } catch {
+      setPhase("in");
+      return;
+    }
+    setPhase("waiting");
+  }
+
+  useEffect(() => {
+    if (phase !== "waiting") return;
+    return sig.watchPeers(code, (peers) => {
+      const me = peers[peerId];
+      if (!me) return;
+      if (me.status === "admitted") setPhase("in");
+      else if (me.status === "denied") setPhase("denied");
+    });
+  }, [phase, code, peerId]);
+
+  // a refused or closed room must not leave the camera running behind the card
+  useEffect(() => {
+    if (phase !== "denied" && phase !== "closed") return;
+    join?.media?.getTracks().forEach((t) => t.stop());
+  }, [phase, join]);
+
+  if (phase !== "in") {
+    return <Lobby code={code} phase={phase} onJoin={enter} onLeave={leave} />;
+  }
+
+  return (
+    <Room
+      code={code}
+      peerId={peerId}
+      name={join?.name ?? "Guest"}
+      mic={join?.mic ?? true}
+      cam={join?.cam ?? true}
+      media={join?.media ?? null}
+      isHost={isHost}
+      onLeave={() => router.push("/")}
+    />
+  );
 }
 
-function Room({ code, name, onLeave }: { code: string; name: string; onLeave: () => void }) {
-  const call = useCall(code, name);
+// The link is the invite, so whoever opens it decides: their own name, and
+// whether the camera and mic go on. Nothing reaches the room until Join.
+function Lobby({
+  code,
+  phase,
+  onJoin,
+  onLeave,
+}: {
+  code: string;
+  phase: Phase;
+  onJoin: (j: Join) => void;
+  onLeave: () => void;
+}) {
+  const [draft, setDraft] = useState("");
+  const [mic, setMic] = useState(true);
+  const [cam, setCam] = useState(true);
+  const [preview, setPreview] = useState<MediaStream | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [joining, setJoining] = useState(false);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const previewRef = useRef<MediaStream | null>(null);
+  const handedOff = useRef(false);
+
+  // A name in the link is a suggestion, never a decision: fill the field with
+  // it, then take it out of the address bar so a copied link cannot carry it on.
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const fromLink = (url.searchParams.get("name") ?? "").trim();
+    const prefill = fromLink || storedName();
+    if (prefill) setDraft(prefill.slice(0, 40));
+    if (url.searchParams.has("name")) {
+      url.searchParams.delete("name");
+      window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const media = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        if (!alive) {
+          media.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        previewRef.current = media;
+        setPreview(media);
+        return;
+      } catch {
+        // no camera here: try for the mic alone
+      }
+      try {
+        const audio = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!alive) {
+          audio.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        previewRef.current = audio;
+        setPreview(audio);
+        setCam(false);
+        setNote("No camera here. You can still join and talk.");
+        return;
+      } catch {
+        // nothing to preview
+      }
+      if (!alive) return;
+      setMic(false);
+      setCam(false);
+      setNote("Camera and mic are blocked in this browser. Allow them, or join and follow the chat.");
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // the preview is the real device, so these are the same switches the room uses
+  useEffect(() => {
+    previewRef.current?.getAudioTracks().forEach((t) => (t.enabled = mic));
+  }, [mic, preview]);
+  useEffect(() => {
+    previewRef.current?.getVideoTracks().forEach((t) => (t.enabled = cam));
+  }, [cam, preview]);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.srcObject !== preview) el.srcObject = preview;
+    void el.play().catch(() => {});
+  }, [preview]);
+
+  // walking away without joining must not leave the camera light on
+  useEffect(
+    () => () => {
+      if (handedOff.current) return;
+      previewRef.current?.getTracks().forEach((t) => t.stop());
+      previewRef.current = null;
+    },
+    [],
+  );
+
+  function joinNow() {
+    if (joining) return;
+    setJoining(true);
+    const chosen = draft.trim().slice(0, 40) || `Anonymous ${Math.random().toString(36).slice(2, 6)}`;
+    rememberName(chosen);
+    // the room takes this stream over instead of asking for the devices again
+    handedOff.current = true;
+    onJoin({ name: chosen, mic, cam, media: previewRef.current });
+  }
+
+  const typed = draft.trim();
+  const waiting = phase === "waiting";
+  const refused = phase === "denied" || phase === "closed";
+
+  return (
+    <div className={s.lobby}>
+      <div className={`${s.lobbyCard} glass`}>
+        <div className={s.lobbyHead}>
+          <span className={s.wordmark}>Cove</span>
+          <span className={s.slash}>/</span>
+          <span className={s.roomName}>{code}</span>
+        </div>
+
+        {!refused && (
+          <div className={s.lobbyPreview}>
+            <video ref={videoRef} className={s.lobbyVideo} autoPlay playsInline muted />
+            {(!preview || !cam) && (
+              <div className={s.lobbyOff}>
+                <span className={s.lobbyAvatar}>{typed ? initials(typed) : <CamOff size={20} />}</span>
+                <span className={s.lobbyOffNote}>
+                  {preview ? "Your camera is off" : "Starting your camera…"}
+                </span>
+              </div>
+            )}
+            {!waiting && (
+              <div className={s.lobbySwitches}>
+                <button
+                  className={`${s.lobbySwitch} ${mic ? "" : s.lobbySwitchOff}`}
+                  onClick={() => setMic((v) => !v)}
+                  aria-pressed={mic}
+                  aria-label={mic ? "Turn microphone off" : "Turn microphone on"}
+                >
+                  {mic ? <Mic size={16} /> : <MicOff size={16} />}
+                  <span>{mic ? "Mic on" : "Mic off"}</span>
+                </button>
+                <button
+                  className={`${s.lobbySwitch} ${cam ? "" : s.lobbySwitchOff}`}
+                  onClick={() => setCam((v) => !v)}
+                  aria-pressed={cam}
+                  aria-label={cam ? "Turn camera off" : "Turn camera on"}
+                >
+                  {cam ? <Cam size={16} /> : <CamOff size={16} />}
+                  <span>{cam ? "Camera on" : "Camera off"}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className={s.lobbyBody}>
+          {waiting ? (
+            <>
+              <h1 className={s.lobbyTitle}>Waiting for the host</h1>
+              <p className={s.lobbyNote}>
+                {typed || "You"} asked to join {code}. The host has to let you in, and the
+                room opens here the moment they do.
+              </p>
+              <div className={s.lobbyActions}>
+                <span className={s.lobbyWaiting} role="status" aria-live="polite">
+                  <span className={s.lobbyDot} /> Waiting
+                </span>
+                <button className="btn btn-quiet" onClick={onLeave}>
+                  Cancel
+                </button>
+              </div>
+            </>
+          ) : refused ? (
+            <>
+              <h1 className={s.lobbyTitle}>
+                {phase === "denied" ? "Not this time" : "This room is closed"}
+              </h1>
+              <p className={s.lobbyNote}>
+                {phase === "denied"
+                  ? "The host did not let you into this room."
+                  : "The host closed this room, so the link no longer opens a call."}
+              </p>
+              <div className={s.lobbyActions}>
+                <button className="btn btn-primary" onClick={onLeave}>
+                  Back home
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <h1 className={s.lobbyTitle}>Join {code}?</h1>
+              <p className={s.lobbyNote}>
+                {note ?? "This is how you will look and sound in the room. Either can be switched off before you go in."}
+              </p>
+              <div className={s.lobbyField}>
+                <label className={s.lobbyLabel} htmlFor="join-name">
+                  Your name
+                </label>
+                <input
+                  id="join-name"
+                  className="field-input"
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && joinNow()}
+                  placeholder="What should people call you"
+                  autoComplete="off"
+                  maxLength={40}
+                />
+              </div>
+              <div className={s.lobbyActions}>
+                <button className="btn btn-primary" onClick={joinNow} disabled={joining} aria-busy={joining}>
+                  {joining ? "Joining…" : "Join now"}
+                </button>
+                <button className="btn btn-quiet" onClick={onLeave}>
+                  Not now
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Room({
+  code,
+  peerId,
+  name,
+  mic,
+  cam,
+  media,
+  isHost,
+  onLeave,
+}: {
+  code: string;
+  peerId: string;
+  name: string;
+  mic: boolean;
+  cam: boolean;
+  media: MediaStream | null;
+  isHost: boolean;
+  onLeave: () => void;
+}) {
+  const call = useCall(code, name, { mic, cam, media, peerId });
+  const [confirmClose, setConfirmClose] = useState(false);
   const [tab, setTab] = useState<"chat" | "transcript" | "minutes">("chat");
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [sheet, setSheet] = useState<null | "chat" | "minutes" | "live">(null);
@@ -390,12 +757,54 @@ function Room({ code, name, onLeave }: { code: string; name: string; onLeave: ()
 
   async function copyLink() {
     try {
-      await navigator.clipboard.writeText(window.location.href);
+      // the invite carries the room, not the sharer's name
+      const url = new URL(window.location.href);
+      url.searchParams.delete("name");
+      url.hash = "";
+      await navigator.clipboard.writeText(url.toString());
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
       setToast("Copy failed. The room code is " + code + ".");
     }
+  }
+
+  // the host ended the room, or took this person out of it: say so plainly and
+  // stop pretending a call is still going on
+  if (call.removedByHost || call.roomClosed) {
+    return (
+      <div className={s.lobby}>
+        <div className={`${s.lobbyCard} glass`}>
+          <div className={s.lobbyHead}>
+            <span className={s.wordmark}>Cove</span>
+            <span className={s.slash}>/</span>
+            <span className={s.roomName}>{code}</span>
+          </div>
+          <div className={s.lobbyBody}>
+            <h1 className={s.lobbyTitle}>
+              {call.removedByHost ? "You were removed" : "This room is closed"}
+            </h1>
+            <p className={s.lobbyNote}>
+              {call.removedByHost
+                ? "The host removed you from this room, so your camera and mic are off."
+                : isHost
+                  ? "You closed this room for everyone. Anyone opening the link now is turned away."
+                  : "The host closed this room, so the call has ended."}
+            </p>
+            <div className={s.lobbyActions}>
+              {isHost && call.roomClosed && !call.removedByHost && (
+                <button className="btn btn-primary" onClick={() => void call.reopenRoom()}>
+                  Reopen room
+                </button>
+              )}
+              <button className="btn" onClick={onLeave}>
+                Back home
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -491,6 +900,36 @@ function Room({ code, name, onLeave }: { code: string; name: string; onLeave: ()
                     <Board size={16} />
                     <span className={s.menuLabel}>Excalidraw</span>
                   </button>
+                  {isHost && (
+                    <button
+                      className={s.menuItem}
+                      onClick={() => {
+                        setToolsOpen(false);
+                        const next = call.roomMode === "restricted" ? "open" : "restricted";
+                        void call.changeRoomMode(next);
+                        setToast(
+                          next === "restricted"
+                            ? "New people have to be let in from now on."
+                            : "Anyone with the link can join from now on.",
+                        );
+                      }}
+                    >
+                      {call.roomMode === "restricted" ? <Lock size={16} /> : <LockOpen size={16} />}
+                      <span className={s.menuLabel}>
+                        {call.roomMode === "restricted" ? "Let people in one by one" : "Anyone can join"}
+                      </span>
+                      <span className={s.menuState}>{call.roomMode === "restricted" ? "restricted" : "open"}</span>
+                    </button>
+                  )}
+                  {isHost && (
+                    <button
+                      className={`${s.menuItem} ${s.menuDanger}`}
+                      onClick={() => { setToolsOpen(false); setConfirmClose(true); }}
+                    >
+                      <Leave size={16} />
+                      <span className={s.menuLabel}>Close room for everyone</span>
+                    </button>
+                  )}
                   <button className={s.menuItem} onClick={() => { setToolsOpen(false); flipTheme(); }}>
                     {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
                     <span className={s.menuLabel}>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
@@ -533,12 +972,29 @@ function Room({ code, name, onLeave }: { code: string; name: string; onLeave: ()
                   screen: p.isSelf ? undefined : call.streams[p.id]?.screen,
                   selected: selectedId === p.id,
                   pinned: pinnedP?.id === p.id,
+                  host: isHost && p.isSelf,
                   onSelect: () => setSelectedId((v) => (v === p.id ? null : p.id)),
                   onPin: () => {
                     setPinnedId((v) => (v === p.id ? null : p.id));
                     setSelectedId(null);
                   },
                   onFullscreen: () => void toggleFullscreen(p.id),
+                  onMute:
+                    isHost && !p.isSelf && p.micOn
+                      ? () => {
+                          setSelectedId(null);
+                          void call.mutePeer(p.id);
+                          setToast(`Muted ${p.name}.`);
+                        }
+                      : undefined,
+                  onRemove:
+                    isHost && !p.isSelf
+                      ? () => {
+                          setSelectedId(null);
+                          void call.removePeer(p.id);
+                          setToast(`Removed ${p.name} from the room.`);
+                        }
+                      : undefined,
                 });
 
                 if (pinnedP && fit.w > 0) {
@@ -888,6 +1344,52 @@ function Room({ code, name, onLeave }: { code: string; name: string; onLeave: ()
           </button>
         </div>
       </div>
+
+      {isHost && call.waiting.length > 0 && (
+        <div className={s.askWrap} aria-live="polite">
+          {call.waiting.map((w) => (
+            <div className={`${s.ask} glass`} key={w.id} role="group" aria-label={`${w.name} wants to join`}>
+              <span className={s.askWho}>
+                <b>{w.name}</b> wants to join
+              </span>
+              <span className={s.askBtns}>
+                <button className="btn btn-primary" onClick={() => void call.admitPeer(w.id)}>
+                  Admit
+                </button>
+                <button className="btn" onClick={() => void call.denyPeer(w.id)}>
+                  Deny
+                </button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {confirmClose && (
+        <>
+          <button className={s.sheetScrim} onClick={() => setConfirmClose(false)} aria-label="Cancel" />
+          <div className={`${s.confirm} glass`} role="dialog" aria-modal="true" aria-label="Close the room">
+            <h2 className={s.confirmTitle}>Close this room?</h2>
+            <p className={s.confirmNote}>
+              Everyone is taken out of the call, and the link stops opening a room.
+            </p>
+            <div className={s.confirmActions}>
+              <button className="btn" onClick={() => setConfirmClose(false)}>
+                Keep it open
+              </button>
+              <button
+                className={`btn ${s.btnDanger}`}
+                onClick={() => {
+                  setConfirmClose(false);
+                  void call.closeRoom();
+                }}
+              >
+                Close room
+              </button>
+            </div>
+          </div>
+        </>
+      )}
 
       <div className={s.toasts} aria-live="polite">{toast && <div className={s.toast}>{toast}</div>}</div>
     </div>
