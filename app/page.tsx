@@ -134,7 +134,9 @@ export default function Home() {
             </button>
           </div>
           <p className={s.foot}>
-            The room link is the invite. Anyone with it can join.
+            {mode === "restricted"
+              ? "The room link is the invite. You let each person in yourself."
+              : "The room link is the invite. Anyone with it can join."}
           </p>
         </section>
       </main>

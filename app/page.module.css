@@ -89,4 +89,8 @@
 }
 .segBtn:hover { color: var(--ink-soft); }
 .segBtn:focus-visible { outline: 2px solid var(--amber-hot); outline-offset: 1px; }
-.segOn { background: var(--surface-lift); color: var(--ink); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06); }
+.segOn {
+  background: var(--amber-wash);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px rgba(240, 163, 92, 0.28);
+}

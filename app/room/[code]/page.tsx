@@ -425,8 +425,7 @@ function Lobby({
                 </span>
               </div>
             )}
-            {!waiting && (
-              <div className={s.lobbySwitches}>
+            <div className={s.lobbySwitches}>
                 <button
                   className={`${s.lobbySwitch} ${mic ? "" : s.lobbySwitchOff}`}
                   onClick={() => setMic((v) => !v)}
@@ -444,9 +443,8 @@ function Lobby({
                 >
                   {cam ? <Cam size={16} /> : <CamOff size={16} />}
                   <span>{cam ? "Camera on" : "Camera off"}</span>
-                </button>
-              </div>
-            )}
+              </button>
+            </div>
           </div>
         )}
 
@@ -874,7 +872,7 @@ function Room({
               <span className={s.tip}>{theme === "dark" ? "Light mode" : "Dark mode"}</span>
             </button>
           </div>
-          <div className={s.overflowWrap}>
+          <div className={`${s.overflowWrap} ${isHost ? s.overflowHost : ""}`}>
             <button
               className={`${s.overflow} ${toolsOpen ? s.toolOn : ""}`}
               aria-label="More controls"
@@ -915,9 +913,7 @@ function Room({
                       }}
                     >
                       {call.roomMode === "restricted" ? <Lock size={16} /> : <LockOpen size={16} />}
-                      <span className={s.menuLabel}>
-                        {call.roomMode === "restricted" ? "Let people in one by one" : "Anyone can join"}
-                      </span>
+                      <span className={s.menuLabel}>Who can join</span>
                       <span className={s.menuState}>{call.roomMode === "restricted" ? "restricted" : "open"}</span>
                     </button>
                   )}
@@ -927,7 +923,7 @@ function Room({
                       onClick={() => { setToolsOpen(false); setConfirmClose(true); }}
                     >
                       <Leave size={16} />
-                      <span className={s.menuLabel}>Close room for everyone</span>
+                      <span className={s.menuLabel}>Close the room</span>
                     </button>
                   )}
                   <button className={s.menuItem} onClick={() => { setToolsOpen(false); flipTheme(); }}>
